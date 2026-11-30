@@ -22,7 +22,7 @@ Upstream `vLLM 0.32.0` + `baidu/vLLM-ERNIE` targets data-center Hopper/Blackwell
 5. **Unified-memory OOM during shard loading**: Streaming `77.3 GiB/node` of safetensors balloons Linux OS page cache inside the shared `128 GiB` LPDDR5X pool.
 6. **RoCEv2 + `DSpark` speculative overhead**: `fp32` VHA `AllReduce` payloads, `TP=1`-locked `GatedDeepGemmLinear`, PCIe `LL128` stalls, and `1.44 GB/step` of dense BF16 `DSparkMarkovHead` memory reads bottleneck decode and evict long-context KV caches.
 
-This repository solves **all six** cleanly at Docker build & launch time via [`patches/patch_gb10_ernie55.py`](patches/patch_gb10_ernie55.py) and [`scripts/launch_cluster.py`](scripts/launch_cluster.py) — **zero manual file editing, zero loss in mathematical/model accuracy (`4/4` quality gate passed)**.
+The [build-time patches](patches/patch_gb10_ernie55.py) and [launcher](scripts/launch_cluster.py) address these obstacles. Both recorded configurations passed the same four regression checks; this does not establish unchanged model accuracy across other tasks.
 
 ---
 
@@ -43,7 +43,7 @@ Measured with [`benchmarks/run_benchmark.py`](benchmarks/run_benchmark.py) (raw 
 | **Concurrent Throughput (`C=4`, Sampled `T=0.6`)** | `69.67 tok/s` | **`74.86 tok/s`** | **`+7.4%`** |
 | **Peak Aggregate Throughput (`C=8`, Sampled `T=0.6`)** | `103.88 tok/s` | **`118.07 tok/s`** | **`+13.7%`** |
 | **Peak Aggregate Throughput (`C=8`, Greedy `T=0.0`)** | `110.39 tok/s` | **`115.16 tok/s`** | **`+4.3%`** |
-| **Lossless Quality Gate** | `4 / 4` PASS | **`4 / 4` PASS** | Zero accuracy degradation |
+| **Quality regression cases** | `4 / 4` PASS | **`4 / 4` PASS** | No failures on these cases |
 
 <sub>*Benchmark provenance: `v0.1.0` figures from `benchmarks/results/r0_v010_baseline.json`; `v0.3.0` figures from consecutive full-matrix runs `r2_v030_run1.json` (single-stream & C=1/2/8 concurrency) and `r2_v030_warm_prefix.json` (C=4 sampled & cold/warm long-context prefill).*</sub>
 
@@ -147,11 +147,13 @@ python3 scripts/launch_cluster.py start --wait
 
 > **Note on First-Boot JIT Compilation**: The very first cold launch compiles `SM121` FlashInfer, DeepGEMM (`nvcc`), `b12x` CuTe, and Triton kernels into `CACHE_DIR` (`~8–12 minutes`). Every subsequent restart reuses the persisted host cache and reaches `READY` in **`~75–95 seconds`**.
 
+`start` is create-only: it refuses existing containers (including stopped ones), verifies both nodes have the same full image ID, and starts that ID rather than a mutable tag. If the head cannot start, the worker is retained for diagnosis. `health` checks the expected model name; `status` also checks both running containers and their image IDs. A serving API can therefore pass `health` while `status` reports image drift. Do not stop a healthy deployment solely to clear this warning.
+
 Common lifecycle commands:
 ```bash
 python3 scripts/launch_cluster.py status          # Check container + /health status
 python3 scripts/launch_cluster.py logs -f         # Follow Rank 0 logs (--rank 1 for Node 1)
-python3 scripts/launch_cluster.py stop            # Stop containers on both nodes
+python3 scripts/launch_cluster.py stop            # Explicitly remove both containers; interrupts service
 ```
 
 ---
@@ -192,6 +194,8 @@ curl http://127.0.0.1:8898/v1/chat/completions \
 ```
 
 ### 3. Reproduce the Full Benchmark & `4/4` Quality Gate
+
+`--verify-quality` executes model-generated Python with the benchmark user's permissions. Run the benchmark client in an isolated, disposable environment without credentials, personal files, or a Docker socket. Omit this flag for performance-only runs.
 
 ```bash
 python3 benchmarks/run_benchmark.py \

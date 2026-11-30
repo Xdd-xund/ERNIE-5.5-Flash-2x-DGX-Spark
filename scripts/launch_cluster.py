@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -98,6 +99,71 @@ def require_ok(res: subprocess.CompletedProcess, label: str) -> subprocess.Compl
         detail = (res.stderr or res.stdout or "").strip()
         sys.exit(f"ERROR: {label} failed (exit {res.returncode}):\n{detail}")
     return res
+
+
+def rank_command(rank: int, worker: str, command: list[str]) -> subprocess.CompletedProcess:
+    return run_local(command) if rank == 0 else run_node1(worker, shlex.join(command))
+
+
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def verify_start(args: argparse.Namespace) -> str:
+    ids = []
+    for rank in (0, 1):
+        result = rank_command(rank, args.node1_ssh, ['docker', 'ps', '-a', '--format', '{{.Names}}'])
+        names = require_ok(result, f'Rank {rank} container inventory').stdout.splitlines()
+        if args.container_name in names:
+            sys.exit(f'Rank {rank}: {args.container_name} already exists; start never replaces containers. Inspect status first.')
+        result = rank_command(rank, args.node1_ssh, ['docker', 'image', 'inspect', '--format', '{{.Id}}', '--', args.image])
+        image_id = require_ok(result, f'Rank {rank} image lookup').stdout.strip()
+        if not IMAGE_ID.fullmatch(image_id):
+            sys.exit(f'Rank {rank}: could not verify full image ID')
+        ids.append(image_id)
+    if ids[0] != ids[1]:
+        sys.exit(f'Image mismatch: {ids[0]} != {ids[1]}; sync a single build before starting.')
+    return ids[0]
+
+
+def show_status(args: argparse.Namespace) -> None:
+    running_ids = []
+    for rank in (0, 1):
+        result = rank_command(rank, args.node1_ssh, ['docker', 'container', 'inspect', '--format', '{{.State.Status}} {{.Image}}', '--', args.container_name])
+        fields = result.stdout.strip().split()
+        if result.returncode or len(fields) != 2 or not IMAGE_ID.fullmatch(fields[1]):
+            print(f'Rank {rank}: not verified ({result.stderr.strip() or "invalid inspect output"})')
+            continue
+        state, image_id = fields
+        print(f'Rank {rank}: {state} {image_id}')
+        if state == 'running':
+            running_ids.append(image_id)
+    ready, detail = check_http_ready(args.port, args.host, args.served_model_name)
+    print(f'API: {detail}')
+    if len(running_ids) != 2:
+        sys.exit('Cluster: could not verify two running ranks')
+    if running_ids[0] != running_ids[1]:
+        sys.exit('Cluster: running image IDs differ')
+    if not ready:
+        sys.exit('Cluster: expected model is not ready')
+
+
+def stop_cluster(args: argparse.Namespace) -> None:
+    targets = []
+    for rank in (1, 0):
+        result = rank_command(rank, args.node1_ssh, ['docker', 'ps', '-a', '--no-trunc', '--format', '{{.ID}} {{.Names}}'])
+        rows = require_ok(result, f'Rank {rank} container inventory').stdout.splitlines()
+        for row in rows:
+            fields = row.split()
+            if len(fields) != 2 or not re.fullmatch(r'[0-9a-f]{64}', fields[0]):
+                sys.exit(f'Rank {rank}: invalid container inventory')
+            if fields[1] == args.container_name:
+                targets.append((rank, fields[0]))
+    for rank, container_id in targets:
+        result = rank_command(rank, args.node1_ssh, ['docker', 'rm', '-f', '--', container_id])
+        require_ok(result, f'Rank {rank} remove {container_id}')
+        print(f'Rank {rank}: removed {container_id}')
+    if not targets:
+        print('No containers with the configured name on either node.')
 
 
 def build_docker_cmd(
@@ -269,7 +335,7 @@ def build_docker_cmd(
     return cmd + vllm_args
 
 
-def check_http_ready(port: int, bind_host: str = "0.0.0.0", timeout_s: float = 3.0) -> tuple[bool, str]:
+def check_http_ready(port: int, bind_host: str, expected_model: str, timeout_s: float = 3.0) -> tuple[bool, str]:
     probe_host = "127.0.0.1" if bind_host in ("", "0.0.0.0", "::") else bind_host
     if ":" in probe_host and not probe_host.startswith("["):
         probe_host = f"[{probe_host}]"
@@ -280,7 +346,9 @@ def check_http_ready(port: int, bind_host: str = "0.0.0.0", timeout_s: float = 3
                 return False, f"HTTP {r.status}"
         with _DIRECT_OPENER.open(f"{base}/v1/models", timeout=timeout_s) as r:
             data = json.loads(r.read().decode("utf-8"))
-            models = [m.get("id", "?") for m in data.get("data", [])]
+            models = [m.get("id") for m in data.get("data", [])]
+            if expected_model not in models:
+                return False, f"Expected {expected_model!r} at {base}; found {models}"
             return True, f"READY at {base} (models={models})"
     except Exception as exc:
         return False, str(exc)
@@ -376,7 +444,7 @@ def main(argv: list[str] | None = None) -> None:
         fabric_prefix_len=args.fabric_prefix_len,
         ib_gid_index=args.ib_gid_index,
         container_name=args.container_name,
-        image=args.image,
+        image=verify_start(args) if args.action == 'start' else args.image,
         served_model_name=args.served_model_name,
         bind_host=args.host,
         port=args.port,
@@ -421,27 +489,16 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.action == "stop":
-        run_local(["docker", "rm", "-f", args.container_name])
-        run_node1(args.node1_ssh, f"docker rm -f {shlex.quote(args.container_name)}")
-        print(f"Stopped {args.container_name} on Node 0 ({args.node0_ip}) and Node 1 ({args.node1_ip}).")
+        stop_cluster(args)
         return
 
     if args.action == "health":
-        ok, detail = check_http_ready(args.port, args.host)
+        ok, detail = check_http_ready(args.port, args.host, args.served_model_name)
         print(f"Health: {detail}")
         sys.exit(0 if ok else 1)
 
     if args.action == "status":
-        flt = f"name=^/{args.container_name}$"
-        r0 = run_local(["docker", "ps", "-a", "--filter", flt, "--format", "Node 0: {{.Status}} ({{.Image}})"])
-        r1 = run_node1(
-            args.node1_ssh,
-            f"docker ps -a --filter {shlex.quote(flt)} --format 'Node 1: {{{{.Status}}}} ({{{{.Image}}}})'",
-        )
-        print(r0.stdout.strip() or "Node 0: not running")
-        print(r1.stdout.strip() or "Node 1: not running")
-        ok, detail = check_http_ready(args.port, args.host)
-        print(f"API   : {detail if ok else 'not ready (' + detail + ')'}")
+        show_status(args)
         return
 
     if args.action == "logs":
@@ -476,18 +533,11 @@ def main(argv: list[str] | None = None) -> None:
         f"Node 1 mkdir {args.node1_cache_dir}",
     )
 
-    run_local(["docker", "rm", "-f", args.container_name])
-    run_node1(args.node1_ssh, f"docker rm -f {shlex.quote(args.container_name)}")
-
     require_ok(
         run_node1(args.node1_ssh, " ".join(shlex.quote(x) for x in cmd1)),
         f"Node 1 ({args.node1_ssh}) docker run",
     )
-    res0 = run_local(cmd0)
-    if res0.returncode != 0:
-        # Clean up orphan Rank 1 container if Rank 0 failed to start
-        run_node1(args.node1_ssh, f"docker rm -f {shlex.quote(args.container_name)}")
-        require_ok(res0, "Node 0 docker run")
+    require_ok(run_local(cmd0), 'Node 0 docker run (Rank 1 retained for inspection)')
 
     print(
         f"Started {args.container_name} ({args.image}):\n"
@@ -502,7 +552,7 @@ def main(argv: list[str] | None = None) -> None:
         t0 = time.monotonic()
         last_log = 0.0
         while time.monotonic() - t0 < args.wait_timeout:
-            ok, detail = check_http_ready(args.port, args.host)
+            ok, detail = check_http_ready(args.port, args.host, args.served_model_name)
             if ok:
                 elapsed = int(time.monotonic() - t0)
                 print(f"[{elapsed}s] {detail}")
