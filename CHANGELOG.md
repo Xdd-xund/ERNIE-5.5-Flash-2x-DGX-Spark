@@ -4,6 +4,13 @@ All notable engineering milestones, kernel adaptations, and verified benchmark p
 
 ---
 
+## Unreleased: cluster lifecycle checks
+
+- `start` never removes existing containers. It checks both nodes before changing state and launches by a shared, immutable image ID.
+- `health` checks the configured model name; `status` separately reports the running image IDs. SSH errors, stopped ranks, and mismatches return nonzero.
+- Explicit `stop` resolves full container IDs on both nodes before removing anything, removes the worker first, and reports Docker failures. A partial start is retained for diagnosis.
+- No GPU kernel or serving defaults changed; the historical benchmark results below are unchanged.
+
 ## [v0.3.0] — Production Speed & KV-Cache Optimization Release
 
 ### Highlights (vs. `v0.1.0` Initial Adaptation Baseline)

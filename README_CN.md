@@ -21,7 +21,7 @@
 5. **128 GiB 统一内存加载权重时 Page Cache 挤爆 OOM**：每节点读取 `77.3 GiB` safetensors 分片时，Linux 文件页缓存直接占用同一块 `128 GiB` LPDDR5X 物理内存池。
 6. **跨机 RoCEv2 与 `DSpark` 投机头带宽瓶颈**：`VHAPostMix` 默认升 `fp32` 跨机 `AllReduce`、`GatedDeepGemmLinear` 锁死 `TP=1`、PCIe `LL128` 协议延迟尖峰，以及 7 步 `DSparkMarkovHead` 每步搬运 `1.44 GB` BF16 词表矩阵并挤压 KV Cache 容量。
 
-本仓库通过构建期幂等补丁 [`patches/patch_gb10_ernie55.py`](patches/patch_gb10_ernie55.py) 与启动器 [`scripts/launch_cluster.py`](scripts/launch_cluster.py) **一次性无损解决全部问题**（通过 4 项严格数学/代码/JSON/并发工具调用门禁验证）。
+本仓库的[构建期补丁](patches/patch_gb10_ernie55.py)与[启动器](scripts/launch_cluster.py)针对上述问题。两个已记录版本都通过了数学、代码、JSON、并发工具调用四项回归测试；这不能证明其他任务上的精度没有变化。
 
 ---
 
@@ -42,7 +42,7 @@
 | **四并发总吞吐 (`C=4`, Sampled `T=0.6`)** | `69.67 tok/s` | **`74.86 tok/s`** | **`+7.4%`** |
 | **八并发峰值吞吐 (`C=8`, Sampled `T=0.6`)** | `103.88 tok/s` | **`118.07 tok/s`** | **`+13.7%`** |
 | **八并发贪婪吞吐 (`C=8`, Greedy `T=0.0`)** | `110.39 tok/s` | **`115.16 tok/s`** | **`+4.3%`** |
-| **无损质量门禁 (`Quality Gate`)** | `4 / 4` 全通过 | **`4 / 4` 全通过** | **零精度损失** |
+| **质量回归测试** | `4 / 4` 全通过 | **`4 / 4` 全通过** | 这四个用例均未失败 |
 
 <sub>*数据来源说明：`v0.1.0` 对应 `benchmarks/results/r0_v010_baseline.json`；`v0.3.0` 对应连续两轮全矩阵实测 `r2_v030_run1.json`（单路及 C=1/2/8 并发）与 `r2_v030_warm_prefix.json`（C=4 采样及冷/热长上下文预填充）。*</sub>
 
@@ -122,6 +122,8 @@ python3 scripts/launch_cluster.py start --wait
 
 > **首次启动提示**：首次在空缓存目录（`CACHE_DIR`）启动时，系统会为 `GB10 (SM121)` 现场 JIT 编译 `FlashInfer`、`DeepGEMM`、`b12x` 和 `Triton` 算子，约需 **8～12 分钟**；编译产物会自动持久化在宿主机 `CACHE_DIR` 中，**此后每次重启仅需 75～95 秒即可就绪**。
 
+`start` 只创建新容器：任一节点已有同名容器（包括已停止的），或两端完整镜像 ID 不一致，都会退出。检查通过后使用镜像 ID 启动，不再依赖可变标签。主节点启动失败时保留从节点供排查。`health` 检查接口上是否有指定模型，`status` 还检查两端容器是否运行、镜像是否一致。因此，接口可用与镜像不一致可以同时成立；不要为了消除告警而停掉健康服务。
+
 常用运维命令：
 ```bash
 python3 scripts/launch_cluster.py status          # 查看双机容器与健康状态
@@ -150,7 +152,7 @@ curl http://127.0.0.1:8898/v1/chat/completions \
   }'
 ```
 
-运行完整吞吐基准与 4 项无损质量门禁：
+运行完整吞吐基准与 4 项质量回归测试。`--verify-quality` 会以评测客户端的权限执行模型生成的 Python；请在不含凭据、个人文件或 Docker 套接字的一次性隔离环境运行评测客户端。只测速可省略此选项。
 
 ```bash
 python3 benchmarks/run_benchmark.py \
